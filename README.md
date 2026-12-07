@@ -31,8 +31,8 @@ whose maintainer answers the direction below and [`docs/THREAT-MODEL.md`](docs/T
 
 | Crate | What it is | Builds for wasm |
 |---|---|---|
-| `craft-ext-core` | Package manifest, ids, paths, trust tiers, the theme palette and contrast check, the catalogue index schema. Pure data and validation. 63 tests; 27 deliberate breakages each caught (`docs/mutation_check.py core`). | yes |
-| `craft-ext-store` | The shared store on disk: bounded unpacking, atomic installs, enable per app, the read side apps use. Never touches the network. 48 tests; 34 deliberate breakages, 31 caught and 3 equivalent with stated reasons (`docs/mutation_check.py store`). | no |
+| `craft-ext-core` | Package manifest, ids, paths, trust tiers, the theme palette and contrast check, the catalogue index schema. Pure data and validation. 66 tests; 27 deliberate breakages each caught (`docs/mutation_check.py core`). | yes |
+| `craft-ext-store` | The shared store on disk: bounded unpacking, atomic installs, enable per app, the read side apps use. Never touches the network. 68 tests; 48 deliberate breakages, 46 caught and 2 equivalent with stated reasons (`docs/mutation_check.py store`). | no |
 
 ## Rules this code follows
 
@@ -44,6 +44,19 @@ whose maintainer answers the direction below and [`docs/THREAT-MODEL.md`](docs/T
 - Themes carry no code. The code on `main` gives plug-ins no files, network or clock and requires the
   permissions list to be empty; the accepted design replaces that with permission families — declared in
   the manifest, granted by the person in the host, checked on every call — once the operations kit lands.
+
+## Linking a Craft Hub project
+
+P7 catalogue publishers can set `hub_project_id` on the pinned release for a Hub listing. The
+launcher joins that value to the listing's `public_id`. The release supplies the extension ID,
+package kind, app IDs, version, GitHub Releases asset URL, SHA-256 and byte size. Hub supplies the
+project page and display metadata, including its own project kind and compatibility text.
+
+Clients authenticate the catalogue and resolve the listing with `Index::pinned_for_hub_project`.
+Listings without an eligible offer can still link to their Hub page. After downloading the
+selected asset, clients pass the bytes and pinned entry to `Store::install_catalogue_zip`. The
+store checks the archive and its manifest before committing one shared install. Each compatible
+app enables that copy independently.
 
 ## What is not done
 

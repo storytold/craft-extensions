@@ -6,7 +6,7 @@
 //! a later gate; until then only first-party entries are admitted to a release build.
 
 use crate::id::{AppId, ExtensionId};
-use crate::manifest::{Kind, MAX_APPS, is_sha256_hex, valid_https_url};
+use crate::manifest::{Kind, MAX_APPS, Manifest, is_sha256_hex, valid_https_url};
 use crate::text::{Lines, validate_text};
 use crate::tier::{Policy, Tier};
 use crate::version::Version;
@@ -30,6 +30,9 @@ pub struct IndexEntry {
     pub sha256: String,
     pub size: u64,
     pub apps: Vec<AppId>,
+    /// The craft.ing listing's stable `public_id`, when this release is its current offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_project_id: Option<String>,
 }
 
 /// An extension (or every version of it below `below`) that must be turned off wherever it is installed.
@@ -39,6 +42,9 @@ pub struct Revocation {
     /// Revoke versions strictly below this one. Absent means every version.
     #[serde(default)]
     pub below: Option<Version>,
+    /// Withdraw only this archive, optionally in addition to the range in `below`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub reason: String,
 }
 
@@ -65,7 +71,9 @@ pub enum IndexError {
     TooManyRevocations,
     BadEntry,
     DuplicateEntry,
+    DuplicateProjectOffer,
     BadRevocation,
+    PackageMismatch,
 }
 
 impl fmt::Display for IndexError {
@@ -80,7 +88,9 @@ impl fmt::Display for IndexError {
             IndexError::TooManyRevocations => "the catalogue lists too many withdrawn items",
             IndexError::BadEntry => "the catalogue has an item that is not valid",
             IndexError::DuplicateEntry => "the catalogue lists the same item twice",
+            IndexError::DuplicateProjectOffer => "the catalogue offers two downloads for the same Craft Hub listing",
             IndexError::BadRevocation => "the catalogue has a withdrawn item that is not valid",
+            IndexError::PackageMismatch => "the downloaded package does not match its catalogue listing",
         })
     }
 }
@@ -88,7 +98,8 @@ impl fmt::Display for IndexError {
 impl std::error::Error for IndexError {}
 
 impl IndexEntry {
-    fn check(&self) -> Result<(), IndexError> {
+    /// Checks the record's fields. The caller verifies where the record came from.
+    pub fn check(&self) -> Result<(), IndexError> {
         let policy = Policy::standard();
         let limits = self.kind.limits();
         let ok = validate_text(&self.name, 64, Lines::One).is_ok()
@@ -97,10 +108,45 @@ impl IndexEntry {
             && self.size <= limits.max_total
             && !self.apps.is_empty()
             && self.apps.len() <= MAX_APPS
+            && self.apps.iter().collect::<BTreeSet<_>>().len() == self.apps.len()
+            && self.hub_project_id.as_deref().is_none_or(|id| valid_hub_project_id(id) && github_release_asset(&self.url) && self.size > 0)
             && self.tier != Tier::FromFile
             && policy.check_id(self.tier, &self.id).is_ok();
         if ok { Ok(()) } else { Err(IndexError::BadEntry) }
     }
+
+    /// Checks that the parsed package has the advertised identity and supports exactly the listed apps.
+    pub fn check_manifest(&self, manifest: &Manifest) -> Result<(), IndexError> {
+        if self.id != manifest.id
+            || self.version != manifest.version
+            || self.kind != manifest.kind
+            || self.apps.len() != manifest.compat.len()
+            || !manifest.compat.keys().all(|app| self.apps.contains(app))
+        {
+            return Err(IndexError::PackageMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn valid_hub_project_id(id: &str) -> bool {
+    id.strip_prefix("project_").is_some_and(|payload| {
+        payload.len() == 26
+            && payload.starts_with(|c| matches!(c, '0'..='7'))
+            && payload.bytes().all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
+    })
+}
+
+/// Checks the shape of the download URL. The catalogue publisher verifies ownership of the repo.
+fn github_release_asset(url: &str) -> bool {
+    let Some(path) = url.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    let mut parts = path.split('/');
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()), (Some(_), Some(_), Some("releases"), Some("download")))
+        && parts.clone().count() >= 2
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && !path.contains(['?', '#', '\\'])
 }
 
 #[derive(Deserialize)]
@@ -133,14 +179,20 @@ impl Index {
             return Err(IndexError::TooManyRevocations);
         }
         let mut seen = BTreeSet::new();
+        let mut project_offers = BTreeSet::new();
         for entry in &index.entries {
             entry.check()?;
             if !seen.insert((&entry.id, entry.version)) {
                 return Err(IndexError::DuplicateEntry);
             }
+            if let Some(project) = &entry.hub_project_id
+                && !project_offers.insert(project)
+            {
+                return Err(IndexError::DuplicateProjectOffer);
+            }
         }
         for r in &index.revoked {
-            if validate_text(&r.reason, 200, Lines::One).is_err() {
+            if validate_text(&r.reason, 200, Lines::One).is_err() || r.sha256.as_deref().is_some_and(|hash| !is_sha256_hex(hash)) {
                 return Err(IndexError::BadRevocation);
             }
         }
@@ -148,13 +200,27 @@ impl Index {
     }
 
     /// Entries this build may offer: the policy decides which tiers count.
-    pub fn admitted<'a>(&'a self, policy: &'a Policy) -> impl Iterator<Item = &'a IndexEntry> + 'a {
+    pub fn admitted<'a>(&'a self, policy: &Policy) -> impl Iterator<Item = &'a IndexEntry> + use<'a> {
+        let policy = *policy;
         self.entries.iter().filter(move |e| policy.admit(e.tier).is_ok())
+    }
+
+    /// Resolves a craft.ing listing's `public_id` against an authenticated catalogue.
+    /// The caller verifies authenticity and rollback protection before using the catalogue.
+    pub fn pinned_for_hub_project(&self, public_id: &str, now: u64, policy: &Policy) -> Option<&IndexEntry> {
+        if self.expires_at <= now {
+            return None;
+        }
+        self.admitted(policy).find(|entry| {
+            entry.hub_project_id.as_deref() == Some(public_id)
+                && !self.is_revoked(&entry.id, entry.version)
+                && !self.revoked.iter().any(|r| r.sha256.as_deref() == Some(&entry.sha256))
+        })
     }
 
     /// True when this id and version has been withdrawn.
     pub fn is_revoked(&self, id: &ExtensionId, version: Version) -> bool {
-        self.revoked.iter().any(|r| &r.id == id && r.below.is_none_or(|limit| version < limit))
+        self.revoked.iter().any(|r| &r.id == id && r.below.map_or(r.sha256.is_none(), |limit| version < limit))
     }
 }
 
