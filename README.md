@@ -58,6 +58,29 @@ selected asset, clients pass the bytes and pinned entry to `Store::install_catal
 store checks the archive and its manifest before committing one shared install. Each compatible
 app enables that copy independently.
 
+### Sign and publish
+
+Use the protected catalogue signing runner with `tuftool` 0.17 or later, the approved public
+TUF root, and the key-source handles for its timestamp, snapshot and targets roles. The root
+role uses the offline 2-of-3 policy in T10. Keep the signed root history as
+`<version>.root.json` beside the current root.
+
+Pass the reviewed `catalogue.json`, the directory of exact author release archives named
+`<extension-id>-<version>.zip`, and the last published catalogue version. Use version zero
+for the initial publication. The builder verifies every archive before signing and reads the
+signed target back before making the output available to the Hub deploy.
+
+```sh
+scripts/sign-catalogue.sh "$root_metadata" "$reviewed_catalogue" "$release_archives" \
+  "$last_published_version" "$new_output" "$timestamp_key_source" "$snapshot_key_source" "$targets_key_source"
+```
+
+Publish the generated `metadata/` and `targets/` trees together under
+`https://craft.ing/extension-catalogue/`. Increment the catalogue version and republish before
+the timestamp expires. The launcher build receives the approved public root as
+`ARTCRAFT_EXTENSION_CATALOGUE_TUF_ROOT`. Review the package owner, source and compatibility
+through the P7 admission process before preparing the signing inputs.
+
 ## What is not done
 
 Signatures, the signed expiring catalogue, the revocation list wired to a running launcher, the permission
