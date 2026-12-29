@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 
 const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const NOW: u64 = 1_800_000_000;
+const HUB_PROJECT: &str = "project_0123456789abcdefghjkmnpqrs";
 
 fn entry(id: &str, tier: &str) -> Value {
     json!({
@@ -77,6 +78,8 @@ fn entries_are_checked_hard() {
         ("sha256", json!("ABC")),
         ("size", json!(Kind::Theme.limits().max_total + 1)),
         ("apps", json!([])),
+        ("apps", json!(["photocraft", "photocraft"])),
+        ("hub_project_id", json!("pack_0123456789abcdefghjkmnpqrs")),
     ];
     for (field, value) in bad_entries {
         let mut v = index();
@@ -97,6 +100,83 @@ fn the_same_id_and_version_twice_is_refused() {
     second["version"] = json!("1.1.0");
     v["entries"] = json!([entry("org.storytold.a", "first-party"), second]);
     assert!(parse(&v).is_ok(), "two versions of one extension are fine");
+}
+
+#[test]
+fn a_hub_listing_resolves_only_to_its_pinned_current_offer() {
+    let mut v = index();
+    v["entries"][0]["hub_project_id"] = json!(HUB_PROJECT);
+    let mut newer = v["entries"][0].clone();
+    newer["version"] = json!("2.0.0");
+    v["entries"].as_array_mut().unwrap().push(newer);
+    assert_eq!(parse(&v), Err(IndexError::DuplicateProjectOffer));
+
+    v["entries"][2].as_object_mut().unwrap().remove("hub_project_id");
+    let catalogue = parse(&v).unwrap();
+    let policy = Policy::standard();
+    assert_eq!(catalogue.pinned_for_hub_project(HUB_PROJECT, NOW, &policy), Some(&catalogue.entries[0]));
+    assert!(catalogue.pinned_for_hub_project("project_1123456789abcdefghjkmnpqrs", NOW, &policy).is_none());
+    assert!(catalogue.pinned_for_hub_project(HUB_PROJECT, catalogue.expires_at, &policy).is_none());
+
+    v["revoked"] = json!([{"id": v["entries"][0]["id"], "below": "2.0.0", "reason": "Withdrawn"}]);
+    assert!(parse(&v).unwrap().pinned_for_hub_project(HUB_PROJECT, NOW, &policy).is_none());
+
+    v["revoked"] = json!([{"id": v["entries"][0]["id"], "sha256": HASH, "reason": "Withdrawn archive"}]);
+    assert!(parse(&v).unwrap().pinned_for_hub_project(HUB_PROJECT, NOW, &policy).is_none());
+    v["entries"][0]["sha256"] = json!("f".repeat(64));
+    assert!(parse(&v).unwrap().pinned_for_hub_project(HUB_PROJECT, NOW, &policy).is_some());
+}
+
+#[test]
+fn a_hub_offer_requires_a_github_release_asset() {
+    let mut v = index();
+    v["entries"][0]["hub_project_id"] = json!(HUB_PROJECT);
+    assert!(parse(&v).is_ok());
+    for url in [
+        "https://example.org/storytold/example/releases/download/v1/theme.zip",
+        "https://github.com/storytold/example/releases/tag/v1",
+        "https://github.com/storytold/example/releases/latest/download/theme.zip",
+        "https://github.com/storytold/example/releases/download/v1/",
+    ] {
+        v["entries"][0]["url"] = json!(url);
+        assert_eq!(parse(&v), Err(IndexError::BadEntry), "{url}");
+    }
+}
+
+#[test]
+fn a_package_must_match_the_catalogue_release_and_its_exact_app_set() {
+    let catalogue = parse(&index()).unwrap();
+    let entry = &catalogue.entries[0];
+    let manifest = json!({
+        "schema": 1,
+        "id": entry.id,
+        "version": entry.version,
+        "kind": entry.kind,
+        "name": entry.name,
+        "publisher": {"name": "Example"},
+        "compat": {"launcher": {}, "photocraft": {"min_app": "1.0.0"}},
+        "files": [{"path": "theme.json", "sha256": HASH, "size": 1200}]
+    });
+    let manifest = Manifest::parse(manifest.to_string().as_bytes()).unwrap();
+    let app = |id| AppId::new(id).unwrap();
+    assert_eq!(entry.check_manifest(&manifest), Ok(()));
+    for apps in [
+        vec![app("photocraft")],
+        vec![app("photocraft"), app("launcher"), app("filmcraft")],
+        vec![app("photocraft"), app("filmcraft")],
+        vec![app("photocraft"), app("photocraft")],
+    ] {
+        let mut wrong = entry.clone();
+        wrong.apps = apps;
+        assert_eq!(wrong.check_manifest(&manifest), Err(IndexError::PackageMismatch));
+    }
+    for wrong in [
+        IndexEntry { id: ExtensionId::new("org.storytold.other").unwrap(), ..entry.clone() },
+        IndexEntry { version: Version::new(1, 1, 0), ..entry.clone() },
+        IndexEntry { kind: Kind::Resource, ..entry.clone() },
+    ] {
+        assert_eq!(wrong.check_manifest(&manifest), Err(IndexError::PackageMismatch));
+    }
 }
 
 #[test]
@@ -170,7 +250,9 @@ fn messages_are_plain_language() {
         IndexError::TooManyRevocations,
         IndexError::BadEntry,
         IndexError::DuplicateEntry,
+        IndexError::DuplicateProjectOffer,
         IndexError::BadRevocation,
+        IndexError::PackageMismatch,
     ] {
         let text = e.to_string().to_lowercase();
         for word in ["index", "schema", "revoked", "sha", "json", "rollback", "manifest"] {
