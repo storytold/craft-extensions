@@ -67,6 +67,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ext-ops"
+version = "0.1.0"
+dependencies = [
+ "craft-ext-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-ext-store"
 version = "0.1.0"
 dependencies = [
